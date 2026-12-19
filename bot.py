@@ -136,10 +136,13 @@ def main_menu_keyboard(data: dict, owner_view: bool) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(f"📸 دلائل الثقة المنشورة: {proof_count}", callback_data="proof_help")],
         [
             InlineKeyboardButton("⚙️ نص الثقة الافتراضي", callback_data="edit_proof_default"),
-            InlineKeyboardButton("🔢 ضبط عداد الثقة", callback_data="edit_proof_count"),
         ],
     ]
     if owner_view:
+        keyboard.append([
+            InlineKeyboardButton("🔢 ضبط عداد الثقة", callback_data="edit_proof_count"),
+            InlineKeyboardButton("🔄 تصفير دلائل الثقة", callback_data="reset_proof_count"),
+        ])
         keyboard.append([
             InlineKeyboardButton("📡 إعدادات القنوات", callback_data="channels_menu"),
             InlineKeyboardButton(f"👥 الأدمنية ({len(data.get('admins', {}))})", callback_data="admins_menu"),
@@ -488,6 +491,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     if cb == "set_main_channel":
         if not owner_view:
+            await query.edit_message_text("⛔ تغيير القنوات مسموح للمالك فقط.", reply_markup=back_keyboard())
             return ConversationHandler.END
         await query.edit_message_text(
             "📢 أرسل الآن يوزر القناة الرئيسية (مثل `@main_channel`) أو الآيدي الرقمي (مثل `-1001234567890`):",
@@ -498,6 +502,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     if cb == "set_proof_channel":
         if not owner_view:
+            await query.edit_message_text("⛔ تغيير القنوات مسموح للمالك فقط.", reply_markup=back_keyboard())
             return ConversationHandler.END
         await query.edit_message_text(
             "🛡 أرسل الآن يوزر قناة دلائل الثقة (مثل `@proof_channel`) أو الآيدي الرقمي (مثل `-1009876543210`):",
@@ -541,6 +546,9 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return WAITING_DEFAULT_PROOF_TEXT
 
     if cb == "edit_proof_count":
+        if not owner_view:
+            await query.edit_message_text("⛔ هذا الخيار للمالك فقط.", reply_markup=back_keyboard())
+            return ConversationHandler.END
         await query.edit_message_text(
             f"🔢 العداد الحالي هو: **{data['proof_count']}** (الصورة القادمة #{data['proof_count'] + 1}).\n\n"
             "أرسل الرقم الجديد الذي تريد أن يحفظه البوت (مثلاً `0` أو `15`)، أو /cancel للإلغاء:",
@@ -548,6 +556,35 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             parse_mode="Markdown",
         )
         return WAITING_PROOF_COUNT
+
+    if cb == "reset_proof_count":
+        if not owner_view:
+            await query.edit_message_text("⛔ تصفير دلائل الثقة مسموح للمالك فقط.", reply_markup=back_keyboard())
+            return ConversationHandler.END
+        keyboard = [
+            [InlineKeyboardButton("✅ نعم، صفّر العداد إلى 0 الآن", callback_data="confirm_reset_proof_count")],
+            [InlineKeyboardButton("❌ إلغاء", callback_data="main_menu")],
+        ]
+        await query.edit_message_text(
+            f"⚠️ هل أنت متأكد أنك تريد **تصفير** عداد صور دلائل الثقة؟\n"
+            f"العدد الحالي: **{data['proof_count']}** ← سيصبح **0** (والصورة القادمة ستبدأ من **#1**).",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode="Markdown",
+        )
+        return ConversationHandler.END
+
+    if cb == "confirm_reset_proof_count":
+        if not owner_view:
+            await query.edit_message_text("⛔ تصفير دلائل الثقة مسموح للمالك فقط.", reply_markup=back_keyboard())
+            return ConversationHandler.END
+        data["proof_count"] = 0
+        save_data(data, reason="reset proof count to 0 by owner")
+        await query.edit_message_text(
+            "🔄 تم تصفير عداد دلائل الثقة بنجاح إلى **0**!\nالصورة القادمة ستأخذ الرقم **#1**.",
+            reply_markup=main_menu_keyboard(data, owner_view),
+            parse_mode="Markdown",
+        )
+        return ConversationHandler.END
 
     if cb == "publish_proof_default":
         photo_id = context.user_data.pop("pending_photo_id", None)
@@ -784,9 +821,10 @@ async def save_default_proof_caption(update: Update, context: ContextTypes.DEFAU
 
 
 async def save_proof_count(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    data = load_data()
-    if not is_admin(update, data):
+    if not is_owner(update):
+        await update.message.reply_text("⛔ تعديل أو تصفير عداد دلائل الثقة مسموح للمالك فقط.")
         return ConversationHandler.END
+    data = load_data()
     raw = update.message.text.strip()
     if not raw.isdigit():
         await update.message.reply_text("❌ الرجاء إرسال رقم صحيح فقط (مثلاً 0 أو 10).")
