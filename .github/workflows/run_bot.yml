@@ -1,0 +1,57 @@
+name: Run Telegram Bot Forever
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 */5 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: telegram-bot-runner
+  cancel-in-progress: false
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Configure Git for saving bot_data.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Run bot for 5h 25m
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_ID: ${{ secrets.ADMIN_ID }}
+          CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
+          RUN_SECONDS: "19500"
+          GIT_AUTO_PUSH: "1"
+        run: python bot.py
+
+      - name: Final backup of bot_data.json
+        if: always()
+        run: |
+          git add bot_data.json 2>/dev/null || true
+          git diff --cached --quiet || (git commit -m "chore: save bot data" && git push)
+
+      - name: Auto-restart workflow immediately
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run run_bot.yml --repo "${{ github.repository }}"
