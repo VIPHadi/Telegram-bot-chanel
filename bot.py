@@ -19,7 +19,8 @@ from telegram.ext import (
 # ================= الإعدادات الأساسية =================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
 OWNER_ID = int(os.getenv("ADMIN_ID", "123456789"))  # آيدي المالك الأساسي في تلغرام
-CHANNEL_ID = os.getenv("CHANNEL_ID", "@your_channel_username")
+DEFAULT_MAIN_CHANNEL = os.getenv("CHANNEL_ID", "@your_channel_username")
+DEFAULT_PROOF_CHANNEL = os.getenv("PROOF_CHANNEL_ID", DEFAULT_MAIN_CHANNEL)
 
 # مدة التشغيل قبل إعادة التشغيل التلقائي (بالثواني).
 # 0 يعني يشتغل بدون توقف. على GitHub Actions نضبطها 19500 ثانية (5 ساعات و25 دقيقة).
@@ -31,15 +32,20 @@ DATA_FILE = Path("bot_data.json")
 
 # حالات المحادثة
 WAITING_TEMPLATE_TEXT = 1
-WAITING_PROOF_CAPTION = 2
-WAITING_DEFAULT_PROOF_TEXT = 3
-WAITING_PROOF_COUNT = 4
-WAITING_OWNER_NAME = 5
-WAITING_ADD_ADMIN = 6
+WAITING_TEMPLATE_EDIT = 2
+WAITING_ALERT_TEXT = 3
+WAITING_ALERT_EDIT = 4
+WAITING_PROOF_CAPTION = 5
+WAITING_DEFAULT_PROOF_TEXT = 6
+WAITING_PROOF_COUNT = 7
+WAITING_OWNER_NAME = 8
+WAITING_ADD_ADMIN = 9
+WAITING_MAIN_CHANNEL = 10
+WAITING_PROOF_CHANNEL = 11
 
 
 def load_data() -> dict:
-    """تحميل الكلايش وعداد دلائل الثقة وبيانات المالك والأدمنية."""
+    """تحميل الكلايش والتنبيهات وعداد الثقة والقنوات وبيانات المالك والأدمنية."""
     if DATA_FILE.exists():
         with open(DATA_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -48,10 +54,14 @@ def load_data() -> dict:
 
     data.setdefault("templates", {})
     data.setdefault("next_id", 1)
+    data.setdefault("alerts", {})
+    data.setdefault("next_alert_id", 1)
     data.setdefault("proof_count", 0)
     data.setdefault("default_proof_caption", "✅ إثبات ثقة رقم #{num}")
     data.setdefault("owner_name", "المالك")
     data.setdefault("admins", {})  # {"user_id": "الاسم"}
+    data.setdefault("main_channel", DEFAULT_MAIN_CHANNEL)
+    data.setdefault("proof_channel", DEFAULT_PROOF_CHANNEL)
     return data
 
 
@@ -82,7 +92,6 @@ def is_owner(update: Update) -> bool:
 
 
 def is_admin(update: Update, data: dict | None = None) -> bool:
-    """يتحقق إذا كان المستخدم هو المالك أو أحد الأدمنية المضافين."""
     user = update.effective_user
     if user is None:
         return False
@@ -94,7 +103,6 @@ def is_admin(update: Update, data: dict | None = None) -> bool:
 
 
 def get_actor_name(update: Update, data: dict) -> str:
-    """إرجاع اسم المالك أو الأدمن المحفوظ في البوت."""
     user = update.effective_user
     if user is None:
         return "غير معروف"
@@ -104,7 +112,6 @@ def get_actor_name(update: Update, data: dict) -> str:
 
 
 def format_proof_caption(template: str, num: int, publisher_name: str = "") -> str:
-    """إدخال رقم دليل الثقة مكان {num} واسم الناشر مكان {by} إن وجد."""
     text = (template or "").strip()
     if not text:
         return f"#{num}"
@@ -118,10 +125,13 @@ def format_proof_caption(template: str, num: int, publisher_name: str = "") -> s
 def main_menu_keyboard(data: dict, owner_view: bool) -> InlineKeyboardMarkup:
     proof_count = data["proof_count"]
     keyboard = [
-        [InlineKeyboardButton("📋 الكلايش المحفوظة (للنشر السريع)", callback_data="list_templates")],
+        [
+            InlineKeyboardButton(f"📋 الكلايش ({len(data['templates'])})", callback_data="list_templates"),
+            InlineKeyboardButton(f"🚨 التنبيهات ({len(data['alerts'])})", callback_data="list_alerts"),
+        ],
         [
             InlineKeyboardButton("➕ إضافة كليشة", callback_data="add_template"),
-            InlineKeyboardButton("🗑 حذف كليشة", callback_data="delete_menu"),
+            InlineKeyboardButton("➕ إضافة تنبيه", callback_data="add_alert"),
         ],
         [InlineKeyboardButton(f"📸 دلائل الثقة المنشورة: {proof_count}", callback_data="proof_help")],
         [
@@ -131,14 +141,17 @@ def main_menu_keyboard(data: dict, owner_view: bool) -> InlineKeyboardMarkup:
     ]
     if owner_view:
         keyboard.append([
-            InlineKeyboardButton(f"👑 اسم المالك: {data.get('owner_name', 'المالك')}", callback_data="edit_owner_name"),
+            InlineKeyboardButton("📡 إعدادات القنوات", callback_data="channels_menu"),
             InlineKeyboardButton(f"👥 الأدمنية ({len(data.get('admins', {}))})", callback_data="admins_menu"),
+        ])
+        keyboard.append([
+            InlineKeyboardButton(f"👑 اسم المالك: {data.get('owner_name', 'المالك')}", callback_data="edit_owner_name"),
         ])
     return InlineKeyboardMarkup(keyboard)
 
 
-def back_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع للقائمة الرئيسية", callback_data="main_menu")]])
+def back_keyboard(target: str = "main_menu") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data=target)]])
 
 
 def dashboard_text(update: Update, data: dict) -> str:
@@ -146,14 +159,21 @@ def dashboard_text(update: Update, data: dict) -> str:
     name = get_actor_name(update, data)
     return (
         f"👋 أهلاً **{name}** ({role})\n\n"
-        f"📢 القناة المرتبطة: `{CHANNEL_ID}`\n"
-        f"👑 المالك: **{data.get('owner_name', 'المالك')}**\n"
-        f"👥 عدد الأدمنية: **{len(data.get('admins', {}))}**\n"
-        f"📋 عدد الكلايش المحفوظة: **{len(data['templates'])}**\n"
-        f"📸 عدد دلائل الثقة المنشورة: **{data['proof_count']}**\n"
-        f"➡️ الصورة القادمة ستأخذ الرقم: **#{data['proof_count'] + 1}**\n\n"
-        "اختر من الأزرار بالأسفل، أو أرسل صورة سكرين مباشرة لنشرها كدليل ثقة:"
+        f"📢 القناة الرئيسية (كلايش + تنبيهات): `{data['main_channel']}`\n"
+        f"🛡 قناة دلائل الثقة: `{data['proof_channel']}`\n"
+        f"📋 الكلايش: **{len(data['templates'])}** | 🚨 التنبيهات: **{len(data['alerts'])}**\n"
+        f"📸 دلائل الثقة المنشورة: **{data['proof_count']}** (القادم: **#{data['proof_count'] + 1}**)\n\n"
+        "اختر من الأزرار بالأسفل، أو أرسل صورة سكرين مباشرة لنشرها في قناة دلائل الثقة:"
     )
+
+
+async def notify_owner(context: ContextTypes.DEFAULT_TYPE, update: Update, action_text: str) -> None:
+    if is_owner(update):
+        return
+    try:
+        await context.bot.send_message(chat_id=OWNER_ID, text=action_text)
+    except Exception:
+        pass
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -175,13 +195,15 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not is_admin(update, data):
         return
     admins_list = data.get("admins", {})
-    admins_text = "\n".join([f"  - {name} (`{uid}`)" for uid, name in admins_list.items()]) or "  - لا يوجد أدمنية مضافون بعد"
+    admins_text = "\n".join([f"  - {name} (`{uid}`)" for uid, name in admins_list.items()]) or "  - لا يوجد أدمنية مضافون"
     await update.message.reply_text(
-        f"📊 **الإحصائيات المحفوظة:**\n"
-        f"• المالك: **{data.get('owner_name', 'المالك')}**\n"
-        f"• عدد صور دلائل الثقة المنشورة: **{data['proof_count']}**\n"
-        f"• الرقم القادم: **#{data['proof_count'] + 1}**\n"
+        f"📊 **الإحصائيات والإعدادات:**\n"
+        f"• القناة الرئيسية: `{data['main_channel']}`\n"
+        f"• قناة دلائل الثقة: `{data['proof_channel']}`\n"
         f"• عدد الكلايش: **{len(data['templates'])}**\n"
+        f"• عدد التنبيهات: **{len(data['alerts'])}**\n"
+        f"• صور دلائل الثقة المنشورة: **{data['proof_count']}** (القادم: **#{data['proof_count'] + 1}**)\n"
+        f"• المالك: **{data.get('owner_name', 'المالك')}**\n"
         f"• الأدمنية ({len(admins_list)}):\n{admins_text}",
         parse_mode="Markdown",
     )
@@ -193,18 +215,10 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         return ConversationHandler.END
     context.user_data.pop("pending_photo_id", None)
     context.user_data.pop("pending_photo_caption", None)
+    context.user_data.pop("edit_template_id", None)
+    context.user_data.pop("edit_alert_id", None)
     await update.message.reply_text("تم الإلغاء.", reply_markup=main_menu_keyboard(data, is_owner(update)))
     return ConversationHandler.END
-
-
-async def notify_owner(context: ContextTypes.DEFAULT_TYPE, update: Update, action_text: str) -> None:
-    """إبلاغ المالك إذا قام أحد الأدمنية بالنشر."""
-    if is_owner(update):
-        return
-    try:
-        await context.bot.send_message(chat_id=OWNER_ID, text=action_text)
-    except Exception:
-        pass
 
 
 async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -219,6 +233,8 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     cb = query.data
     owner_view = is_owner(update)
     actor_name = get_actor_name(update, data)
+    main_ch = data["main_channel"]
+    proof_ch = data["proof_channel"]
 
     if cb == "main_menu":
         await query.edit_message_text(
@@ -228,7 +244,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
         return ConversationHandler.END
 
-    # عرض الكلايش للنشر السريع
+    # ==================== الكلايش (القناة الرئيسية) ====================
     if cb == "list_templates":
         templates = data["templates"]
         if not templates:
@@ -242,34 +258,37 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         row = []
         for tid in sorted(templates.keys(), key=lambda x: int(x)):
             preview = templates[tid].strip().splitlines()[0][:18]
-            row.append(InlineKeyboardButton(f"#{tid} | {preview}", callback_data=f"preview_{tid}"))
+            row.append(InlineKeyboardButton(f"#{tid} | {preview}", callback_data=f"preview_tpl_{tid}"))
             if len(row) == 2:
                 keyboard.append(row)
                 row = []
         if row:
             keyboard.append(row)
-        keyboard.append([InlineKeyboardButton("🔙 رجوع", callback_data="main_menu")])
+        keyboard.append([
+            InlineKeyboardButton("➕ إضافة كليشة", callback_data="add_template"),
+            InlineKeyboardButton("🔙 رجوع", callback_data="main_menu"),
+        ])
 
         await query.edit_message_text(
-            "📋 اختر رقم الكليشة لمعاينتها أو نشرها بالقناة:",
+            f"📋 **الكلايش المحفوظة** (تُنشر في: `{main_ch}`)\nاختر رقم الكليشة:",
             reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode="Markdown",
         )
         return ConversationHandler.END
 
-    # معاينة كليشة
-    if cb.startswith("preview_"):
-        tid = cb.split("_", 1)[1]
+    if cb.startswith("preview_tpl_"):
+        tid = cb.split("preview_tpl_", 1)[1]
         content = data["templates"].get(tid)
         if not content:
-            await query.edit_message_text(
-                "❌ هذه الكليشة غير موجودة.",
-                reply_markup=main_menu_keyboard(data, owner_view),
-            )
+            await query.edit_message_text("❌ هذه الكليشة غير موجودة.", reply_markup=back_keyboard("list_templates"))
             return ConversationHandler.END
 
         keyboard = [
-            [InlineKeyboardButton(f"🚀 نشر كليشة #{tid} بالقناة الآن", callback_data=f"publish_{tid}")],
-            [InlineKeyboardButton("🗑 حذف هذه الكليشة", callback_data=f"del_{tid}")],
+            [InlineKeyboardButton(f"🚀 نشر كليشة #{tid} بالقناة الرئيسية", callback_data=f"publish_tpl_{tid}")],
+            [
+                InlineKeyboardButton("✏️ تعديل", callback_data=f"edit_tpl_{tid}"),
+                InlineKeyboardButton("🗑 حذف", callback_data=f"del_tpl_{tid}"),
+            ],
             [InlineKeyboardButton("🔙 رجوع للكلايش", callback_data="list_templates")],
         ]
         await query.edit_message_text(
@@ -278,53 +297,51 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
         return ConversationHandler.END
 
-    # نشر الكليشة
-    if cb.startswith("publish_"):
-        tid = cb.split("_", 1)[1]
+    if cb.startswith("publish_tpl_"):
+        tid = cb.split("publish_tpl_", 1)[1]
         content = data["templates"].get(tid)
         if not content:
-            await query.edit_message_text(
-                "❌ هذه الكليشة غير موجودة.",
-                reply_markup=main_menu_keyboard(data, owner_view),
-            )
+            await query.edit_message_text("❌ هذه الكليشة غير موجودة.", reply_markup=back_keyboard("list_templates"))
             return ConversationHandler.END
 
         try:
-            await context.bot.send_message(chat_id=CHANNEL_ID, text=content)
+            await context.bot.send_message(chat_id=main_ch, text=content)
             await query.edit_message_text(
-                f"✅ تم نشر كليشة رقم #{tid} في القناة بنجاح!\nبواسطة: **{actor_name}**",
+                f"✅ تم نشر كليشة رقم #{tid} في القناة الرئيسية (`{main_ch}`)!\nبواسطة: **{actor_name}**",
                 reply_markup=main_menu_keyboard(data, owner_view),
                 parse_mode="Markdown",
             )
-            await notify_owner(context, update, f"📢 قام الأدمن ({actor_name}) بنشر كليشة رقم #{tid} في القناة.")
+            await notify_owner(context, update, f"📢 قام الأدمن ({actor_name}) بنشر كليشة #{tid} في القناة الرئيسية.")
         except Exception as e:
             await query.edit_message_text(
-                f"⚠️ فشل النشر بالقناة. تأكد أن البوت مشرف (Admin) وله صلاحية النشر.\nالتفاصيل: {e}",
-                reply_markup=back_keyboard(),
+                f"⚠️ فشل النشر في القناة الرئيسية (`{main_ch}`).\nالتفاصيل: {e}",
+                reply_markup=back_keyboard("list_templates"),
+                parse_mode="Markdown",
             )
         return ConversationHandler.END
 
-    # قائمة الحذف
-    if cb == "delete_menu":
-        templates = data["templates"]
-        if not templates:
-            await query.edit_message_text(
-                "📭 لا توجد كلايش لحذفها.",
-                reply_markup=main_menu_keyboard(data, owner_view),
-            )
+    if cb == "add_template":
+        await query.edit_message_text(
+            "✍️ أرسل الآن نص الكليشة الجديدة (أو أرسل /cancel للإلغاء):",
+            reply_markup=back_keyboard("list_templates"),
+        )
+        return WAITING_TEMPLATE_TEXT
+
+    if cb.startswith("edit_tpl_"):
+        tid = cb.split("edit_tpl_", 1)[1]
+        if tid not in data["templates"]:
+            await query.edit_message_text("❌ هذه الكليشة غير موجودة.", reply_markup=back_keyboard("list_templates"))
             return ConversationHandler.END
+        context.user_data["edit_template_id"] = tid
+        await query.edit_message_text(
+            f"✏️ أرسل النص الجديد لاستبدال كليشة **#{tid}** (أو /cancel للإلغاء):",
+            reply_markup=back_keyboard("list_templates"),
+            parse_mode="Markdown",
+        )
+        return WAITING_TEMPLATE_EDIT
 
-        keyboard = [
-            [InlineKeyboardButton(f"🗑 حذف #{tid}", callback_data=f"del_{tid}")]
-            for tid in sorted(templates.keys(), key=lambda x: int(x))
-        ]
-        keyboard.append([InlineKeyboardButton("🔙 رجوع", callback_data="main_menu")])
-        await query.edit_message_text("اختر الكليشة التي تريد حذفها:", reply_markup=InlineKeyboardMarkup(keyboard))
-        return ConversationHandler.END
-
-    # تنفيذ الحذف
-    if cb.startswith("del_"):
-        tid = cb.split("_", 1)[1]
+    if cb.startswith("del_tpl_"):
+        tid = cb.split("del_tpl_", 1)[1]
         if tid in data["templates"]:
             del data["templates"][tid]
             save_data(data, reason=f"delete template #{tid} by {actor_name}")
@@ -333,39 +350,181 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 reply_markup=main_menu_keyboard(data, owner_view),
             )
         else:
+            await query.edit_message_text("❌ الكليشة غير موجودة.", reply_markup=back_keyboard("list_templates"))
+        return ConversationHandler.END
+
+    # ==================== التنبيهات (القناة الرئيسية) ====================
+    if cb == "list_alerts":
+        alerts = data["alerts"]
+        if not alerts:
             await query.edit_message_text(
-                "❌ الكليشة غير موجودة.",
+                "📭 لا توجد كليشات تنبيه محفوظة حالياً.\nاضغط على (➕ إضافة تنبيه) لإضافة أول تنبيه.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("➕ إضافة تنبيه جديد", callback_data="add_alert")],
+                    [InlineKeyboardButton("🔙 رجوع", callback_data="main_menu")],
+                ]),
+            )
+            return ConversationHandler.END
+
+        keyboard = []
+        row = []
+        for aid in sorted(alerts.keys(), key=lambda x: int(x)):
+            preview = alerts[aid].strip().splitlines()[0][:18]
+            row.append(InlineKeyboardButton(f"🚨 #{aid} | {preview}", callback_data=f"preview_alt_{aid}"))
+            if len(row) == 2:
+                keyboard.append(row)
+                row = []
+        if row:
+            keyboard.append(row)
+        keyboard.append([
+            InlineKeyboardButton("➕ إضافة تنبيه", callback_data="add_alert"),
+            InlineKeyboardButton("🔙 رجوع", callback_data="main_menu"),
+        ])
+
+        await query.edit_message_text(
+            f"🚨 **كليشات التنبيهات** (تُنشر في: `{main_ch}`)\nاختر رقم التنبيه لمعاينته أو تعديله أو نشره:",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode="Markdown",
+        )
+        return ConversationHandler.END
+
+    if cb.startswith("preview_alt_"):
+        aid = cb.split("preview_alt_", 1)[1]
+        content = data["alerts"].get(aid)
+        if not content:
+            await query.edit_message_text("❌ هذا التنبيه غير موجود.", reply_markup=back_keyboard("list_alerts"))
+            return ConversationHandler.END
+
+        keyboard = [
+            [InlineKeyboardButton(f"🚨 نشر تنبيه #{aid} بالقناة الرئيسية", callback_data=f"publish_alt_{aid}")],
+            [
+                InlineKeyboardButton("✏️ تعديل", callback_data=f"edit_alt_{aid}"),
+                InlineKeyboardButton("🗑 حذف", callback_data=f"del_alt_{aid}"),
+            ],
+            [InlineKeyboardButton("🔙 رجوع للتنبيهات", callback_data="list_alerts")],
+        ]
+        await query.edit_message_text(
+            f"🚨 معاينة تنبيه رقم #{aid}:\n\n{content}",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
+        return ConversationHandler.END
+
+    if cb.startswith("publish_alt_"):
+        aid = cb.split("publish_alt_", 1)[1]
+        content = data["alerts"].get(aid)
+        if not content:
+            await query.edit_message_text("❌ هذا التنبيه غير موجود.", reply_markup=back_keyboard("list_alerts"))
+            return ConversationHandler.END
+
+        try:
+            await context.bot.send_message(chat_id=main_ch, text=content)
+            await query.edit_message_text(
+                f"✅ تم نشر التنبيه رقم #{aid} في القناة الرئيسية (`{main_ch}`)!\nبواسطة: **{actor_name}**",
                 reply_markup=main_menu_keyboard(data, owner_view),
+                parse_mode="Markdown",
+            )
+            await notify_owner(context, update, f"🚨 قام الأدمن ({actor_name}) بنشر تنبيه #{aid} في القناة الرئيسية.")
+        except Exception as e:
+            await query.edit_message_text(
+                f"⚠️ فشل نشر التنبيه في القناة الرئيسية (`{main_ch}`).\nالتفاصيل: {e}",
+                reply_markup=back_keyboard("list_alerts"),
+                parse_mode="Markdown",
             )
         return ConversationHandler.END
 
-    # إضافة كليشة
-    if cb == "add_template":
+    if cb == "add_alert":
         await query.edit_message_text(
-            "✍️ أرسل الآن نص الكليشة الجديدة (أو أرسل /cancel للإلغاء):",
-            reply_markup=back_keyboard(),
+            "🚨 أرسل الآن نص كليشة التنبيه الجديدة (أو أرسل /cancel للإلغاء):",
+            reply_markup=back_keyboard("list_alerts"),
         )
-        return WAITING_TEMPLATE_TEXT
+        return WAITING_ALERT_TEXT
 
-    # معلومات دلائل الثقة
+    if cb.startswith("edit_alt_"):
+        aid = cb.split("edit_alt_", 1)[1]
+        if aid not in data["alerts"]:
+            await query.edit_message_text("❌ هذا التنبيه غير موجود.", reply_markup=back_keyboard("list_alerts"))
+            return ConversationHandler.END
+        context.user_data["edit_alert_id"] = aid
+        await query.edit_message_text(
+            f"✏️ أرسل النص الجديد لتعديل تنبيه **#{aid}** (أو /cancel للإلغاء):",
+            reply_markup=back_keyboard("list_alerts"),
+            parse_mode="Markdown",
+        )
+        return WAITING_ALERT_EDIT
+
+    if cb.startswith("del_alt_"):
+        aid = cb.split("del_alt_", 1)[1]
+        if aid in data["alerts"]:
+            del data["alerts"][aid]
+            save_data(data, reason=f"delete alert #{aid} by {actor_name}")
+            await query.edit_message_text(
+                f"🗑 تم حذف تنبيه رقم #{aid}.",
+                reply_markup=main_menu_keyboard(data, owner_view),
+            )
+        else:
+            await query.edit_message_text("❌ التنبيه غير موجود.", reply_markup=back_keyboard("list_alerts"))
+        return ConversationHandler.END
+
+    # ==================== إعدادات القنوات (للمالك فقط) ====================
+    if cb == "channels_menu":
+        if not owner_view:
+            await query.edit_message_text("⛔ هذا الخيار للمالك فقط.", reply_markup=back_keyboard())
+            return ConversationHandler.END
+
+        keyboard = [
+            [InlineKeyboardButton("📢 تغيير القناة الرئيسية (كلايش + تنبيهات)", callback_data="set_main_channel")],
+            [InlineKeyboardButton("🛡 تغيير قناة دلائل الثقة", callback_data="set_proof_channel")],
+            [InlineKeyboardButton("🔙 رجوع للقائمة الرئيسية", callback_data="main_menu")],
+        ]
+        await query.edit_message_text(
+            "📡 **إعدادات القنوات المفصولة**\n\n"
+            f"• القناة الرئيسية (الكلايش + التنبيهات):\n`{main_ch}`\n\n"
+            f"• قناة دلائل الثقة (الصور المرقّمة):\n`{proof_ch}`\n\n"
+            "💡 تأكد أن البوت مشرف (Admin) ويمتلك صلاحية النشر في **كلتا** القناتين.",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode="Markdown",
+        )
+        return ConversationHandler.END
+
+    if cb == "set_main_channel":
+        if not owner_view:
+            return ConversationHandler.END
+        await query.edit_message_text(
+            "📢 أرسل الآن يوزر القناة الرئيسية (مثل `@main_channel`) أو الآيدي الرقمي (مثل `-1001234567890`):",
+            reply_markup=back_keyboard("channels_menu"),
+            parse_mode="Markdown",
+        )
+        return WAITING_MAIN_CHANNEL
+
+    if cb == "set_proof_channel":
+        if not owner_view:
+            return ConversationHandler.END
+        await query.edit_message_text(
+            "🛡 أرسل الآن يوزر قناة دلائل الثقة (مثل `@proof_channel`) أو الآيدي الرقمي (مثل `-1009876543210`):",
+            reply_markup=back_keyboard("channels_menu"),
+            parse_mode="Markdown",
+        )
+        return WAITING_PROOF_CHANNEL
+
+    # ==================== دلائل الثقة (قناة الثقة المنفصلة) ====================
     if cb == "proof_help":
         next_num = data["proof_count"] + 1
         preview_cap = format_proof_caption(data["default_proof_caption"], next_num, actor_name)
         await query.edit_message_text(
             "📸 **نظام دلائل الثقة المرقّمة**\n\n"
+            f"• تُنشر في قناة الثقة: `{proof_ch}`\n"
             f"• عدد الصور المنشورة حتى الآن: **{data['proof_count']}**\n"
             f"• رقم الصورة القادمة: **#{next_num}**\n\n"
             "فقط أرسل صورة السكرين هنا مباشرة، والبوت يجهّزها بالنص التالي:\n"
             f"`{preview_cap}`\n\n"
-            "💡 الرموز المتاحة في نص الثقة الافتراضي:\n"
+            "💡 الرموز المتاحة:\n"
             "• `{num}` = رقم دليل الثقة التلقائي\n"
-            "• `{by}` = اسم المالك أو الأدمن الذي نشر الصورة",
+            "• `{by}` = اسم المالك أو الأدمن الناشر",
             reply_markup=back_keyboard(),
             parse_mode="Markdown",
         )
         return ConversationHandler.END
 
-    # تعديل نص الثقة الافتراضي
     if cb == "edit_proof_default":
         await query.edit_message_text(
             "⚙️ أرسل النص الافتراضي الجديد لإثباتات الثقة.\n\n"
@@ -381,7 +540,6 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
         return WAITING_DEFAULT_PROOF_TEXT
 
-    # تعديل عداد الثقة يدوياً
     if cb == "edit_proof_count":
         await query.edit_message_text(
             f"🔢 العداد الحالي هو: **{data['proof_count']}** (الصورة القادمة #{data['proof_count'] + 1}).\n\n"
@@ -390,6 +548,62 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             parse_mode="Markdown",
         )
         return WAITING_PROOF_COUNT
+
+    if cb == "publish_proof_default":
+        photo_id = context.user_data.pop("pending_photo_id", None)
+        if not photo_id:
+            await query.edit_message_text(
+                "❌ لا توجد صورة جاهزة للنشر.",
+                reply_markup=main_menu_keyboard(data, owner_view),
+            )
+            return ConversationHandler.END
+
+        user_caption = context.user_data.pop("pending_photo_caption", None)
+        next_num = data["proof_count"] + 1
+        template = user_caption if user_caption is not None else data["default_proof_caption"]
+        final_caption = format_proof_caption(template, next_num, actor_name)
+
+        try:
+            await context.bot.send_photo(chat_id=proof_ch, photo=photo_id, caption=final_caption)
+            data["proof_count"] = next_num
+            save_data(data, reason=f"proof published #{next_num} by {actor_name}")
+            await query.edit_message_text(
+                f"✅ تم نشر دليل الثقة رقم **#{next_num}** في قناة الثقة (`{proof_ch}`)!\n"
+                f"👤 بواسطة: **{actor_name}**\n"
+                f"📊 إجمالي دلائل الثقة المحفوظة الآن: **{next_num}**",
+                reply_markup=main_menu_keyboard(data, owner_view),
+                parse_mode="Markdown",
+            )
+            await notify_owner(context, update, f"📸 قام الأدمن ({actor_name}) بنشر دليل الثقة رقم #{next_num} في قناة الثقة.")
+        except Exception as e:
+            await query.edit_message_text(
+                f"⚠️ فشل نشر الصورة في قناة الثقة (`{proof_ch}`).\nالتفاصيل: {e}",
+                reply_markup=back_keyboard(),
+                parse_mode="Markdown",
+            )
+        return ConversationHandler.END
+
+    if cb == "publish_proof_custom":
+        if "pending_photo_id" not in context.user_data:
+            await query.edit_message_text(
+                "❌ لا توجد صورة جاهزة.",
+                reply_markup=main_menu_keyboard(data, owner_view),
+            )
+            return ConversationHandler.END
+        await query.edit_message_text(
+            "✍️ أرسل الوصف الذي تريد وضعه تحت الصورة (يمكنك استخدام `{num}` و `{by}`)، أو /cancel للإلغاء:",
+            parse_mode="Markdown",
+        )
+        return WAITING_PROOF_CAPTION
+
+    if cb == "cancel_proof":
+        context.user_data.pop("pending_photo_id", None)
+        context.user_data.pop("pending_photo_caption", None)
+        await query.edit_message_text(
+            "تم إلغاء نشر الصورة.",
+            reply_markup=main_menu_keyboard(data, owner_view),
+        )
+        return ConversationHandler.END
 
     # ==================== إدارة المالك والأدمنية (للمالك فقط) ====================
     if cb == "edit_owner_name":
@@ -429,11 +643,11 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             await query.edit_message_text("⛔ هذا الخيار للمالك فقط.", reply_markup=back_keyboard())
             return ConversationHandler.END
         await query.edit_message_text(
-            "➕ لإضافة أدمن جديد، أرسل **الآيدي الرقمي** ثم **الاسم** بسطر واحد أو مفصولاً بمسافة:\n\n"
+            "➕ لإضافة أدمن جديد، أرسل **الآيدي الرقمي** ثم **الاسم**:\n\n"
             "مثال:\n"
             "`987654321 أحمد`\n\n"
             "أو أرسل /cancel للإلغاء:",
-            reply_markup=back_keyboard(),
+            reply_markup=back_keyboard("admins_menu"),
             parse_mode="Markdown",
         )
         return WAITING_ADD_ADMIN
@@ -452,84 +666,104 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 parse_mode="Markdown",
             )
         else:
-            await query.edit_message_text(
-                "❌ هذا الأدمن غير موجود.",
-                reply_markup=main_menu_keyboard(data, owner_view),
-            )
-        return ConversationHandler.END
-
-    # ==================== نشر صور دلائل الثقة ====================
-    if cb == "publish_proof_default":
-        photo_id = context.user_data.pop("pending_photo_id", None)
-        if not photo_id:
-            await query.edit_message_text(
-                "❌ لا توجد صورة جاهزة للنشر.",
-                reply_markup=main_menu_keyboard(data, owner_view),
-            )
-            return ConversationHandler.END
-
-        user_caption = context.user_data.pop("pending_photo_caption", None)
-        next_num = data["proof_count"] + 1
-        template = user_caption if user_caption is not None else data["default_proof_caption"]
-        final_caption = format_proof_caption(template, next_num, actor_name)
-
-        try:
-            await context.bot.send_photo(chat_id=CHANNEL_ID, photo=photo_id, caption=final_caption)
-            data["proof_count"] = next_num
-            save_data(data, reason=f"proof published #{next_num} by {actor_name}")
-            await query.edit_message_text(
-                f"✅ تم نشر دليل الثقة رقم **#{next_num}** بنجاح!\n"
-                f"👤 بواسطة: **{actor_name}**\n"
-                f"📊 إجمالي دلائل الثقة المحفوظة الآن: **{next_num}**",
-                reply_markup=main_menu_keyboard(data, owner_view),
-                parse_mode="Markdown",
-            )
-            await notify_owner(context, update, f"📸 قام الأدمن ({actor_name}) بنشر دليل الثقة رقم #{next_num}.")
-        except Exception as e:
-            await query.edit_message_text(
-                f"⚠️ فشل نشر الصورة بالقناة.\nالتفاصيل: {e}",
-                reply_markup=back_keyboard(),
-            )
-        return ConversationHandler.END
-
-    if cb == "publish_proof_custom":
-        if "pending_photo_id" not in context.user_data:
-            await query.edit_message_text(
-                "❌ لا توجد صورة جاهزة.",
-                reply_markup=main_menu_keyboard(data, owner_view),
-            )
-            return ConversationHandler.END
-        await query.edit_message_text(
-            "✍️ أرسل الوصف الذي تريد وضعه تحت الصورة (يمكنك استخدام `{num}` و `{by}`)، أو /cancel للإلغاء:",
-            parse_mode="Markdown",
-        )
-        return WAITING_PROOF_CAPTION
-
-    if cb == "cancel_proof":
-        context.user_data.pop("pending_photo_id", None)
-        context.user_data.pop("pending_photo_caption", None)
-        await query.edit_message_text(
-            "تم إلغاء نشر الصورة.",
-            reply_markup=main_menu_keyboard(data, owner_view),
-        )
+            await query.edit_message_text("❌ هذا الأدمن غير موجود.", reply_markup=back_keyboard("admins_menu"))
         return ConversationHandler.END
 
     return ConversationHandler.END
 
 
+# ==================== دوال استقبال النصوص ====================
 async def save_new_template(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     data = load_data()
     if not is_admin(update, data):
         return ConversationHandler.END
-
     tid = str(data["next_id"])
     data["templates"][tid] = update.message.text
     data["next_id"] += 1
     save_data(data, reason=f"add template #{tid}")
-
     await update.message.reply_text(
         f"✅ تم حفظ الكليشة بنجاح برقم **#{tid}**!",
         reply_markup=main_menu_keyboard(data, is_owner(update)),
+        parse_mode="Markdown",
+    )
+    return ConversationHandler.END
+
+
+async def save_edited_template(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    data = load_data()
+    if not is_admin(update, data):
+        return ConversationHandler.END
+    tid = context.user_data.pop("edit_template_id", None)
+    if not tid or tid not in data["templates"]:
+        await update.message.reply_text("❌ تعذر العثور على الكليشة.", reply_markup=main_menu_keyboard(data, is_owner(update)))
+        return ConversationHandler.END
+    data["templates"][tid] = update.message.text
+    save_data(data, reason=f"edit template #{tid}")
+    await update.message.reply_text(
+        f"✅ تم تعديل كليشة رقم **#{tid}** بنجاح!",
+        reply_markup=main_menu_keyboard(data, is_owner(update)),
+        parse_mode="Markdown",
+    )
+    return ConversationHandler.END
+
+
+async def save_new_alert(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    data = load_data()
+    if not is_admin(update, data):
+        return ConversationHandler.END
+    aid = str(data["next_alert_id"])
+    data["alerts"][aid] = update.message.text
+    data["next_alert_id"] += 1
+    save_data(data, reason=f"add alert #{aid}")
+    await update.message.reply_text(
+        f"✅ تم حفظ كليشة التنبيه برقم **#{aid}**!",
+        reply_markup=main_menu_keyboard(data, is_owner(update)),
+        parse_mode="Markdown",
+    )
+    return ConversationHandler.END
+
+
+async def save_edited_alert(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    data = load_data()
+    if not is_admin(update, data):
+        return ConversationHandler.END
+    aid = context.user_data.pop("edit_alert_id", None)
+    if not aid or aid not in data["alerts"]:
+        await update.message.reply_text("❌ تعذر العثور على التنبيه.", reply_markup=main_menu_keyboard(data, is_owner(update)))
+        return ConversationHandler.END
+    data["alerts"][aid] = update.message.text
+    save_data(data, reason=f"edit alert #{aid}")
+    await update.message.reply_text(
+        f"✅ تم تعديل التنبيه رقم **#{aid}** بنجاح!",
+        reply_markup=main_menu_keyboard(data, is_owner(update)),
+        parse_mode="Markdown",
+    )
+    return ConversationHandler.END
+
+
+async def save_main_channel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not is_owner(update):
+        return ConversationHandler.END
+    data = load_data()
+    data["main_channel"] = update.message.text.strip()
+    save_data(data, reason="update main channel")
+    await update.message.reply_text(
+        f"✅ تم تحديث القناة الرئيسية إلى: `{data['main_channel']}`",
+        reply_markup=main_menu_keyboard(data, True),
+        parse_mode="Markdown",
+    )
+    return ConversationHandler.END
+
+
+async def save_proof_channel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not is_owner(update):
+        return ConversationHandler.END
+    data = load_data()
+    data["proof_channel"] = update.message.text.strip()
+    save_data(data, reason="update proof channel")
+    await update.message.reply_text(
+        f"✅ تم تحديث قناة دلائل الثقة إلى: `{data['proof_channel']}`",
+        reply_markup=main_menu_keyboard(data, True),
         parse_mode="Markdown",
     )
     return ConversationHandler.END
@@ -539,10 +773,8 @@ async def save_default_proof_caption(update: Update, context: ContextTypes.DEFAU
     data = load_data()
     if not is_admin(update, data):
         return ConversationHandler.END
-
     data["default_proof_caption"] = update.message.text
     save_data(data, reason="update default proof caption")
-
     sample = format_proof_caption(data["default_proof_caption"], data["proof_count"] + 1, get_actor_name(update, data))
     await update.message.reply_text(
         f"✅ تم تحديث نص الثقة الافتراضي!\n\nمعاينة للصورة القادمة:\n{sample}",
@@ -555,15 +787,12 @@ async def save_proof_count(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     data = load_data()
     if not is_admin(update, data):
         return ConversationHandler.END
-
     raw = update.message.text.strip()
     if not raw.isdigit():
         await update.message.reply_text("❌ الرجاء إرسال رقم صحيح فقط (مثلاً 0 أو 10).")
         return WAITING_PROOF_COUNT
-
     data["proof_count"] = int(raw)
     save_data(data, reason=f"set proof count to {raw}")
-
     await update.message.reply_text(
         f"✅ تم تحديث العداد إلى **{data['proof_count']}**.\nالصورة القادمة ستأخذ الرقم **#{data['proof_count'] + 1}**.",
         reply_markup=main_menu_keyboard(data, is_owner(update)),
@@ -589,7 +818,6 @@ async def save_owner_name(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 async def save_new_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not is_owner(update):
         return ConversationHandler.END
-
     parts = update.message.text.strip().split(maxsplit=1)
     if len(parts) != 2 or not parts[0].isdigit():
         await update.message.reply_text(
@@ -597,14 +825,12 @@ async def save_new_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             parse_mode="Markdown",
         )
         return WAITING_ADD_ADMIN
-
     uid, name = parts[0], parts[1].strip()
     data = load_data()
     data.setdefault("admins", {})[uid] = name
     save_data(data, reason=f"add admin {uid} ({name})")
-
     await update.message.reply_text(
-        f"✅ تمت إضافة الأدمن **{name}** (`{uid}`) بنجاح!\nيقدر الآن يرسل `/start` وينشر الكلايش ودلائل الثقة.",
+        f"✅ تمت إضافة الأدمن **{name}** (`{uid}`) بنجاح!",
         reply_markup=main_menu_keyboard(data, True),
         parse_mode="Markdown",
     )
@@ -627,14 +853,15 @@ async def handle_proof_photo(update: Update, context: ContextTypes.DEFAULT_TYPE)
     preview_caption = format_proof_caption(template, next_num, actor_name)
 
     keyboard = [
-        [InlineKeyboardButton(f"🚀 نشرها برقم #{next_num} الآن", callback_data="publish_proof_default")],
+        [InlineKeyboardButton(f"🚀 نشرها برقم #{next_num} في قناة الثقة", callback_data="publish_proof_default")],
         [InlineKeyboardButton("✍️ تعديل الوصف قبل النشر", callback_data="publish_proof_custom")],
         [InlineKeyboardButton("❌ إلغاء", callback_data="cancel_proof")],
     ]
     await update.message.reply_text(
         f"📸 تم استلام صورة دليل الثقة!\n"
+        f"🛡 الوجهة: `{data['proof_channel']}`\n"
         f"👤 الناشر: **{actor_name}**\n"
-        f"📊 العدد الحالي: **{data['proof_count']}** ← ستكون هذه الصورة رقم **#{next_num}**\n\n"
+        f"📊 العدد الحالي: **{data['proof_count']}** ← رقم هذه الصورة: **#{next_num}**\n\n"
         f"الوصف الذي سيُنشر معها:\n{preview_caption}",
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode="Markdown",
@@ -658,22 +885,24 @@ async def publish_proof_with_custom_caption(update: Update, context: ContextType
     actor_name = get_actor_name(update, data)
     next_num = data["proof_count"] + 1
     final_caption = format_proof_caption(update.message.text, next_num, actor_name)
+    proof_ch = data["proof_channel"]
     try:
-        await context.bot.send_photo(chat_id=CHANNEL_ID, photo=photo_id, caption=final_caption)
+        await context.bot.send_photo(chat_id=proof_ch, photo=photo_id, caption=final_caption)
         data["proof_count"] = next_num
         save_data(data, reason=f"proof published #{next_num} by {actor_name}")
         await update.message.reply_text(
-            f"✅ تم نشر دليل الثقة رقم **#{next_num}** مع الوصف المخصص!\n"
+            f"✅ تم نشر دليل الثقة رقم **#{next_num}** في قناة الثقة (`{proof_ch}`)!\n"
             f"👤 بواسطة: **{actor_name}**\n"
             f"📊 إجمالي دلائل الثقة المحفوظة الآن: **{next_num}**",
             reply_markup=main_menu_keyboard(data, is_owner(update)),
             parse_mode="Markdown",
         )
-        await notify_owner(context, update, f"📸 قام الأدمن ({actor_name}) بنشر دليل الثقة رقم #{next_num}.")
+        await notify_owner(context, update, f"📸 قام الأدمن ({actor_name}) بنشر دليل الثقة رقم #{next_num} في قناة الثقة.")
     except Exception as e:
         await update.message.reply_text(
-            f"⚠️ فشل النشر بالقناة.\nالتفاصيل: {e}",
+            f"⚠️ فشل نشر الصورة في قناة الثقة (`{proof_ch}`).\nالتفاصيل: {e}",
             reply_markup=main_menu_keyboard(data, is_owner(update)),
+            parse_mode="Markdown",
         )
     return ConversationHandler.END
 
@@ -691,11 +920,16 @@ async def run_bot() -> None:
         ],
         states={
             WAITING_TEMPLATE_TEXT: [MessageHandler(filters.TEXT & ~filters.COMMAND, save_new_template)],
+            WAITING_TEMPLATE_EDIT: [MessageHandler(filters.TEXT & ~filters.COMMAND, save_edited_template)],
+            WAITING_ALERT_TEXT: [MessageHandler(filters.TEXT & ~filters.COMMAND, save_new_alert)],
+            WAITING_ALERT_EDIT: [MessageHandler(filters.TEXT & ~filters.COMMAND, save_edited_alert)],
             WAITING_PROOF_CAPTION: [MessageHandler(filters.TEXT & ~filters.COMMAND, publish_proof_with_custom_caption)],
             WAITING_DEFAULT_PROOF_TEXT: [MessageHandler(filters.TEXT & ~filters.COMMAND, save_default_proof_caption)],
             WAITING_PROOF_COUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, save_proof_count)],
             WAITING_OWNER_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, save_owner_name)],
             WAITING_ADD_ADMIN: [MessageHandler(filters.TEXT & ~filters.COMMAND, save_new_admin)],
+            WAITING_MAIN_CHANNEL: [MessageHandler(filters.TEXT & ~filters.COMMAND, save_main_channel)],
+            WAITING_PROOF_CHANNEL: [MessageHandler(filters.TEXT & ~filters.COMMAND, save_proof_channel)],
         },
         fallbacks=[
             CommandHandler("cancel", cancel),
