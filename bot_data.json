@@ -6,9 +6,7 @@
   "proof_count": 0,
   "default_proof_caption": "✅ إثبات ثقة رقم #{num}",
   "owner_name": "ابو حسن",
-  "admins": {
-    "1291764921": "جوسك"
-  },
+  "admins": {},
   "alerts": {},
   "next_alert_id": 1,
   "main_channel": "-1003895784764",
